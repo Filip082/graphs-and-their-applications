@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 import numpy as np
+from numba import njit
 from numpy.typing import NDArray
 
 from graphs import convert, utils
@@ -46,6 +47,65 @@ def _swap_edges(adj_sets: list[set[int]], a: int, b: int, c: int, d: int) -> Non
     adj_sets[d].add(a)
     adj_sets[b].add(c)
     adj_sets[c].add(b)
+
+
+@njit(cache=True)
+def _tour_length_jit(dist: NDArray[np.float64], tour: NDArray[np.int64]) -> float:
+    n = tour.shape[0]
+    total = 0.0
+    for i in range(n):
+        total += dist[tour[i], tour[(i + 1) % n]]
+    return total
+
+
+@njit(cache=True)
+def _simulated_annealing_tsp_jit(
+    dist: NDArray[np.float64],
+    start_tour: NDArray[np.int64],
+    schedule: NDArray[np.float64],
+    max_iter: int,
+    restarts: int,
+    seed: int,
+) -> tuple[NDArray[np.int64], float]:
+    np.random.seed(seed)
+    n = start_tour.shape[0]
+    best_tour = start_tour.copy()
+    best_len = _tour_length_jit(dist, best_tour)
+
+    for restart in range(restarts):
+        tour = start_tour.copy() if restart == 0 else best_tour.copy()
+        current_len = _tour_length_jit(dist, tour)
+
+        for temp in schedule:
+            for _ in range(max_iter):
+                i = np.random.randint(0, n)
+                j = np.random.randint(0, n)
+                diff = (i - j) % n
+                while i == j or diff == 1 or diff == n - 1:
+                    j = np.random.randint(0, n)
+                    diff = (i - j) % n
+                if i > j:
+                    i, j = j, i
+
+                a = tour[i]
+                b = tour[i + 1]
+                c = tour[j]
+                d = tour[(j + 1) % n]
+                delta = dist[a, c] + dist[b, d] - dist[a, b] - dist[c, d]
+
+                if delta < 0.0 or np.random.random() < math.exp(-delta / temp):
+                    left = i + 1
+                    right = j
+                    while left < right:
+                        tour[left], tour[right] = tour[right], tour[left]
+                        left += 1
+                        right -= 1
+                    current_len += delta
+                    if current_len < best_len:
+                        best_len = current_len
+                        best_tour = tour.copy()
+
+    return best_tour, best_len
 
 
 class Graph:
@@ -1122,8 +1182,9 @@ class Graph:
             return 0.0
         if set(tour) != set(range(1, n + 1)):
             raise ValueError(f"tour must be a permutation of 1..{n}")
-        mat = self.adjacency_matrix()
-        return sum(float(mat[tour[i] - 1, tour[(i + 1) % n] - 1]) for i in range(n))
+        dist = np.ascontiguousarray(self.adjacency_matrix(), dtype=np.float64)
+        zero_based = np.asarray([v - 1 for v in tour], dtype=np.int64)
+        return float(_tour_length_jit(dist, zero_based))
 
     def simulated_annealing_tsp(
         self,
@@ -1146,7 +1207,7 @@ class Graph:
                 raise ValueError("initial_tour must be empty when graph has 0 vertices")
             return [], 0.0
 
-        dist = self.adjacency_matrix()
+        dist = np.ascontiguousarray(self.adjacency_matrix(), dtype=np.float64)
 
         if initial_tour is not None:
             if len(initial_tour) != n or set(initial_tour) != set(range(1, n + 1)):
@@ -1169,37 +1230,18 @@ class Graph:
                 "temperatures must be a non-empty sequence of positive floats"
             )
 
-        rng = np.random.default_rng(seed)
-        best_tour = start_tour.copy()
-        best_len = sum(
-            float(dist[best_tour[idx], best_tour[(idx + 1) % n]]) for idx in range(n)
+        start_arr = np.asarray(start_tour, dtype=np.int64)
+        schedule_arr = np.asarray(schedule, dtype=np.float64)
+        jit_seed = int(np.random.default_rng(seed).integers(0, 2**31 - 1))
+
+        best_tour, _ = _simulated_annealing_tsp_jit(
+            dist,
+            start_arr,
+            schedule_arr,
+            max_iter,
+            restarts,
+            jit_seed,
         )
 
-        for restart in range(restarts):
-            tour = start_tour.copy() if restart == 0 else best_tour.copy()
-            current_len = sum(
-                float(dist[tour[idx], tour[(idx + 1) % n]]) for idx in range(n)
-            )
-
-            for temp in schedule:
-                for _ in range(max_iter):
-                    i = int(rng.integers(0, n))
-                    j = int(rng.integers(0, n))
-                    while i == j or (i - j) % n in (1, n - 1):
-                        j = int(rng.integers(0, n))
-                    if i > j:
-                        i, j = j, i
-
-                    a, b = tour[i], tour[i + 1]
-                    c, d = tour[j], tour[(j + 1) % n]
-                    delta = float(dist[a, c] + dist[b, d] - dist[a, b] - dist[c, d])
-
-                    if delta < 0.0 or rng.random() < math.exp(-delta / temp):
-                        tour[i + 1 : j + 1] = reversed(tour[i + 1 : j + 1])
-                        current_len += delta
-                        if current_len < best_len:
-                            best_len = current_len
-                            best_tour = tour.copy()
-
-        one_based_best = [v + 1 for v in best_tour]
+        one_based_best = [int(v) + 1 for v in best_tour]
         return one_based_best, self.tour_length(one_based_best)
